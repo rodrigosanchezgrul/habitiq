@@ -53,22 +53,46 @@ st.markdown(
 )
 
 # ==============================================================================
-# 2. DOMAIN CONSTANTS & METADATA CODEC (MAPPED TO YOUR LIFE OS HABITS)
+# 2. DOMAIN CONSTANTS & METADATA CODEC (ALL TOP HABITS FROM BOTH EXCEL SHEETS)
 # ==============================================================================
+# Top 10 map directly to SQL columns; additional habits hydrate seamlessly from [META:{...}]
+SQL_HABIT_COLS = {
+    "make_up_bed",
+    "teeth_morning",
+    "teeth_evening",
+    "tennis_skills",
+    "english_30_min",
+    "mass",
+    "punctual_1st_class",
+    "coronilla",
+    "read",
+    "sleep_11pm",
+}
+
 HABIT_COLS: Dict[str, str] = {
     "make_up_bed": "Make up the bed",
     "teeth_morning": "Teeth Morning",
     "teeth_evening": "Teeth Evening",
-    "tennis_skills": "Tennis skills",
     "english_30_min": "English - 30 min",
-    "mass": "Mass",
     "punctual_1st_class": "Punctual 1st class",
-    "coronilla": "Coronilla",
+    "cold_shower": "Cold Shower",
+    "gym": "Gym",
+    "tennis_skills": "Tennis skills",
+    "bring_sally_up": "Bring Sally Up",
+    "mass": "Mass",
+    "face_morning": "Face Morning",
+    "wake_7am": "7:00 wake up",
+    "stretch_legs": "Stretch legs",
     "read": "Read",
+    "coronilla": "Coronilla",
     "sleep_11pm": "11:00 sleep",
 }
 
-LABEL_TO_KEY: Dict[str, str] = {v.lower().strip(): k for k, v in HABIT_COLS.items()}
+# Normalize minor spelling/casing variants from Master_Habit_Database
+ALIAS_TO_KEY: Dict[str, str] = {
+    **{v.lower().strip(): k for k, v in HABIT_COLS.items()},
+    "tenis serve and tennis skills": "tennis_skills",
+}
 
 DAY_CONTEXT_OPTIONS = [
     "Normal Workday",
@@ -83,6 +107,7 @@ ENV_TAG_OPTIONS = [
     "Morning Routine Locked",
     "On Campus / Class",
     "Tennis Court",
+    "Gym / Training",
     "Home Study",
     "Church / Parish",
     "No Phone Before 9 AM",
@@ -191,11 +216,13 @@ def load_habit_logs() -> Tuple[pd.DataFrame, Optional[str]]:
         return pd.DataFrame(), err
 
     try:
+        # Fetch up to 2000 rows so all 398+ historical days load cleanly
         res = (
             client.table("habit_logs")
             .select("*")
             .order("log_date", desc=True)
             .order("id", desc=True)
+            .limit(2000)
             .execute()
         )
         rows = res.data or []
@@ -216,11 +243,15 @@ def load_habit_logs() -> Tuple[pd.DataFrame, Optional[str]]:
         df["strongest_habit"] = meta_dicts.apply(lambda m: m.get("strongest_habit", ""))
         df["weakest_habit"] = meta_dicts.apply(lambda m: m.get("weakest_habit", ""))
         df["friction_cause"] = meta_dicts.apply(lambda m: m.get("friction_cause", ""))
+        df["extra_habits"] = meta_dicts.apply(lambda m: m.get("extra_habits", ""))
 
         numeric_cols = ["overall_rating"] + list(HABIT_COLS.keys())
         for col in numeric_cols:
             if col not in df.columns:
                 df[col] = meta_dicts.apply(lambda m: m.get(col, np.nan))
+            else:
+                meta_series = meta_dicts.apply(lambda m: m.get(col, np.nan))
+                df[col] = df[col].fillna(meta_series)
             df[col] = pd.to_numeric(df[col], errors="coerce")
             # Enforce strict Null vs Zero: 0 means NULL/untracked
             df.loc[df[col] <= 0, col] = np.nan
@@ -290,7 +321,7 @@ def compute_habit_streaks(df: pd.DataFrame) -> pd.DataFrame:
                 "Longest Streak": f"{longest}d",
             }
         )
-    return pd.DataFrame(records)
+    return pd.DataFrame(records).sort_values("Executions (≥6)", ascending=False)
 
 
 def get_best_streak_week_means(df: pd.DataFrame) -> pd.Series:
@@ -315,6 +346,33 @@ def get_best_streak_week_means(df: pd.DataFrame) -> pd.Series:
             best_slice = window
 
     return best_slice[list(HABIT_COLS.keys())].mean(axis=0, skipna=True)
+
+
+def build_db_payload(
+    log_date_str: str,
+    day_context: str,
+    overall_rating: int,
+    habit_scores: Dict[str, Optional[int]],
+    went_well: str,
+    adjustment: str,
+    meta_extra: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Pack top 10 habits into SQL columns and all habits into [META:{...}] so zero schema errors occur."""
+    full_meta = dict(meta_extra)
+    for h_key, val in habit_scores.items():
+        if val is not None and int(val) > 0:
+            full_meta[h_key] = int(val)
+
+    payload: Dict[str, Any] = {
+        "log_date": log_date_str,
+        "day_context": day_context,
+        "overall_rating": int(overall_rating),
+        "notes": serialize_notes_with_meta(went_well, adjustment, full_meta),
+    }
+    for sql_col in SQL_HABIT_COLS:
+        val = habit_scores.get(sql_col)
+        payload[sql_col] = None if (val is None or int(val) == 0) else int(val)
+    return payload
 
 
 # ==============================================================================
@@ -368,18 +426,21 @@ tab_radar, tab_trends, tab_log, tab_inspect, tab_corr = st.tabs(
 with tab_radar:
     st.subheader("Habit Radar & Consistency Lab")
     if df.empty:
-        st.info("No habit logs found yet. Import your Excel/CSV in Tab 4 or log today's habits in Tab 3.")
+        st.info("No habit logs found yet. Import `Life OS - Habits.xlsx` in Tab 4 or log today in Tab 3.")
     else:
         max_dt = df["log_date_dt"].max()
         df_7d = df[df["log_date_dt"] >= (max_dt - pd.Timedelta(days=6))]
         df_30d = df[df["log_date_dt"] >= (max_dt - pd.Timedelta(days=29))]
 
-        mean_7d = df_7d[list(HABIT_COLS.keys())].mean(axis=0, skipna=True)
-        mean_30d = df_30d[list(HABIT_COLS.keys())].mean(axis=0, skipna=True)
-        mean_best = get_best_streak_week_means(df)
+        # Show top 10 most-tracked habits on the radar for readability
+        top_radar_keys = (
+            df[list(HABIT_COLS.keys())].notna().sum().sort_values(ascending=False).head(10).index.tolist()
+        )
+        radar_labels = [HABIT_COLS[k] for k in top_radar_keys]
 
-        labels = list(HABIT_COLS.values())
-        keys = list(HABIT_COLS.keys())
+        mean_7d = df_7d[top_radar_keys].mean(axis=0, skipna=True)
+        mean_30d = df_30d[top_radar_keys].mean(axis=0, skipna=True)
+        mean_best = get_best_streak_week_means(df)[top_radar_keys]
 
         fig_radar = go.Figure()
         for trace_name, series, color, fill_mode in [
@@ -387,13 +448,13 @@ with tab_radar:
             ("30-Day Average", mean_30d, "#6366F1", "none"),
             ("Last 7 Days", mean_7d, "#F59E0B", "toself"),
         ]:
-            r_vals = [float(series[k]) if pd.notna(series[k]) else None for k in keys]
+            r_vals = [float(series[k]) if pd.notna(series[k]) else None for k in top_radar_keys]
             if any(v is not None for v in r_vals):
                 if all(v is not None for v in r_vals):
-                    theta_plot = labels + [labels[0]]
+                    theta_plot = radar_labels + [radar_labels[0]]
                     r_plot = r_vals + [r_vals[0]]
                 else:
-                    theta_plot = labels
+                    theta_plot = radar_labels
                     r_plot = r_vals
                     fill_mode = "none"
 
@@ -416,11 +477,11 @@ with tab_radar:
             showlegend=True,
             legend=dict(orientation="h", yanchor="bottom", y=1.08, xanchor="center", x=0.5),
             margin=dict(l=40, r=40, t=55, b=35),
-            height=440,
+            height=450,
         )
         st.plotly_chart(fig_radar, use_container_width=True)
 
-        st.markdown("#### Streak & Consistency Ledger (Execution Threshold: ≥ 6.0)")
+        st.markdown("#### Streak & Consistency Ledger (All 16 Core Life OS Habits)")
         streak_df = compute_habit_streaks(df)
         if not streak_df.empty:
             st.dataframe(
@@ -442,12 +503,12 @@ with tab_radar:
         st.markdown("#### Recent 14-Day Execution Heatmap")
         recent_14 = (
             df.sort_values("log_date_dt")
-            .groupby("log_date", as_index=False)[list(HABIT_COLS.keys())]
+            .groupby("log_date", as_index=False)[top_radar_keys]
             .max()
             .tail(14)
         )
         if not recent_14.empty:
-            heat_matrix = recent_14.set_index("log_date")[list(HABIT_COLS.keys())].T
+            heat_matrix = recent_14.set_index("log_date")[top_radar_keys].T
             heat_matrix.index = [HABIT_COLS[k] for k in heat_matrix.index]
             fig_heat = px.imshow(
                 heat_matrix,
@@ -458,7 +519,7 @@ with tab_radar:
                 aspect="auto",
                 text_auto=".0f",
             )
-            fig_heat.update_layout(margin=dict(l=10, r=10, t=20, b=10), height=340)
+            fig_heat.update_layout(margin=dict(l=10, r=10, t=20, b=10), height=350)
             st.plotly_chart(fig_heat, use_container_width=True)
 
 # ------------------------------------------------------------------------------
@@ -481,7 +542,7 @@ with tab_trends:
         selected_habits = st.multiselect(
             "Overlay Individual Habits on Trend Chart",
             options=list(HABIT_COLS.keys()),
-            default=["tennis_skills", "english_30_min"],
+            default=["make_up_bed", "english_30_min", "tennis_skills"],
             format_func=lambda k: HABIT_COLS[k],
         )
 
@@ -492,7 +553,7 @@ with tab_trends:
                 y=daily_ts["execution_score"],
                 mode="markers",
                 name="Daily Execution Score",
-                marker=dict(size=7, color="rgba(148, 163, 184, 0.7)"),
+                marker=dict(size=6, color="rgba(148, 163, 184, 0.65)"),
             )
         )
         fig_trend.add_trace(
@@ -587,7 +648,7 @@ with tab_trends:
 # ------------------------------------------------------------------------------
 with tab_log:
     st.subheader("Log Daily Habits")
-    st.caption("Set a slider to `0` if untracked/N/A today (`NULL`). Completed binary habits default well at `10`.")
+    st.caption("Set a slider to `0` if untracked/N/A today (`NULL`). Completed habits score `6–10`.")
 
     if st.session_state.save_banner:
         st.success(st.session_state.save_banner)
@@ -622,7 +683,7 @@ with tab_log:
         st.markdown("---")
         st.markdown("**Life OS Habit Pillars** (`0 = Not Tracked Today`, `1–10 = Execution Quality`)")
 
-        habit_scores_input: Dict[str, int] = {}
+        habit_scores_input: Dict[str, Optional[int]] = {}
         habit_items = list(HABIT_COLS.items())
         for row_start in range(0, len(habit_items), 4):
             cols = st.columns(4)
@@ -664,7 +725,7 @@ with tab_log:
         with r1:
             went_well_input = st.text_area(
                 "What Went Well Today",
-                placeholder="e.g., Completed English 30 min and morning/evening routine...",
+                placeholder="e.g., Completed English 30 min, Cold Shower, and morning routine...",
                 height=90,
                 key="form_went_well",
             )
@@ -691,24 +752,15 @@ with tab_log:
                 "weakest_habit": "" if weakest_input == "None" else weakest_input,
                 "friction_cause": friction_input,
             }
-            for col_key, score_val in habit_scores_input.items():
-                if int(score_val) > 0:
-                    meta_payload[col_key] = int(score_val)
-
-            notes_packed = serialize_notes_with_meta(
+            db_payload = build_db_payload(
+                log_date_str=log_date_input.strftime("%Y-%m-%d"),
+                day_context=day_context_input,
+                overall_rating=int(overall_rating_input),
+                habit_scores=habit_scores_input,
                 went_well=went_well_input,
                 adjustment=adjustment_input,
-                meta=meta_payload,
+                meta_extra=meta_payload,
             )
-
-            db_payload: Dict[str, Any] = {
-                "log_date": log_date_input.strftime("%Y-%m-%d"),
-                "day_context": day_context_input,
-                "overall_rating": int(overall_rating_input),
-                "notes": notes_packed,
-            }
-            for col_key, score_val in habit_scores_input.items():
-                db_payload[col_key] = None if int(score_val) == 0 else int(score_val)
 
             try:
                 res = client.table("habit_logs").insert(db_payload).execute()
@@ -736,7 +788,7 @@ with tab_inspect:
     st.subheader("Inspect, Edit, Delete & Clean Database View")
 
     if df.empty:
-        st.info("No records in `habit_logs` yet. Use the Google Form / Excel Bulk Importer below to load your sheets.")
+        st.info("No records in `habit_logs` yet. Upload `Life OS - Habits.xlsx` below to import all 398 rows.")
     else:
         row_options = df["id"].dropna().astype(int).tolist()
 
@@ -780,10 +832,13 @@ with tab_inspect:
                         except Exception as exc:
                             st.error(f"Delete Failed — Exact Reason: {exc}")
 
-            m_cols = st.columns(5)
+            m_cols = st.columns(4)
             for idx, (col_key, col_label) in enumerate(HABIT_COLS.items()):
-                with m_cols[idx % 5]:
+                with m_cols[idx % 4]:
                     st.metric(col_label, fmt_val(sel_row[col_key], 0))
+
+            if fmt_val(sel_row["extra_habits"]) != "-":
+                st.caption(f"**Additional Historical Habits Logged:** {sel_row['extra_habits']}")
 
             sp1, sp2 = st.columns(2)
             sp1.markdown(f"**Strongest Habit:** {fmt_val(sel_row['strongest_habit'])}")
@@ -815,7 +870,7 @@ with tab_inspect:
                 with ec4:
                     edit_env = st.text_input("Environment Tag", value=str(sel_row["env_tag"] or ""))
 
-                edit_habits: Dict[str, int] = {}
+                edit_habits: Dict[str, Optional[int]] = {}
                 h_items = list(HABIT_COLS.items())
                 for r_start in range(0, len(h_items), 4):
                     cols = st.columns(4)
@@ -867,21 +922,17 @@ with tab_inspect:
                         "strongest_habit": edit_strongest,
                         "weakest_habit": edit_weakest,
                         "friction_cause": edit_friction,
+                        "extra_habits": str(sel_row["extra_habits"] or ""),
                     }
-                    for col_key, val in edit_habits.items():
-                        if int(val) > 0:
-                            upd_meta[col_key] = int(val)
-
-                    upd_payload: Dict[str, Any] = {
-                        "log_date": edit_date.strftime("%Y-%m-%d"),
-                        "day_context": edit_ctx,
-                        "overall_rating": int(edit_overall),
-                        "notes": serialize_notes_with_meta(
-                            edit_went_well, edit_adjustment, upd_meta
-                        ),
-                    }
-                    for col_key, val in edit_habits.items():
-                        upd_payload[col_key] = None if int(val) == 0 else int(val)
+                    upd_payload = build_db_payload(
+                        log_date_str=edit_date.strftime("%Y-%m-%d"),
+                        day_context=edit_ctx,
+                        overall_rating=int(edit_overall),
+                        habit_scores=edit_habits,
+                        went_well=edit_went_well,
+                        adjustment=edit_adjustment,
+                        meta_extra=upd_meta,
+                    )
 
                     try:
                         upd_res = (
@@ -906,6 +957,7 @@ with tab_inspect:
             "day_context": "Context",
             "overall_rating": "Overall",
             **HABIT_COLS,
+            "extra_habits": "Other Tracked Habits",
             "env_tag": "Environment",
             "friction_cause": "Friction / Root Cause",
             "went_well": "Went Well",
@@ -933,62 +985,50 @@ with tab_inspect:
         )
 
     # --------------------------------------------------------------------------
-    # GOOGLE FORMS & EXCEL BULK IMPORTER (SUPPORTS ALL SHEETS & MULTI-SELECT)
+    # HYBRID EXCEL / CSV IMPORTER (PARSES BOTH FORM RESPONSES & MASTER DATABASE)
     # --------------------------------------------------------------------------
     st.markdown("---")
-    with st.expander("📤 Import Google Form / Excel Sheets (Auto-Parses Comma-Separated Habits)", expanded=True):
+    with st.expander(
+        "📤 Import `Life OS - Habits.xlsx` (Auto-Merges New Form Responses + Master History)",
+        expanded=True,
+    ):
         uploaded_files = st.file_uploader(
-            "Upload one or both CSV / Excel habit sheets",
-            type=["csv", "xlsx"],
+            "Upload `Life OS - Habits.xlsx` (or CSVs)",
+            type=["xlsx", "csv"],
             accept_multiple_files=True,
         )
         if uploaded_files:
-            frames: List[pd.DataFrame] = []
+            sheet_tables: List[Tuple[str, pd.DataFrame]] = []
             for uf in uploaded_files:
                 if uf.name.endswith(".xlsx"):
                     xls = pd.ExcelFile(uf)
-                    for sheet in xls.sheet_names:
-                        s_df = pd.read_excel(uf, sheet_name=sheet)
+                    for sheet_name in xls.sheet_names:
+                        s_df = pd.read_excel(uf, sheet_name=sheet_name)
                         s_df.columns = [str(c).strip() for c in s_df.columns]
-                        frames.append(s_df)
+                        sheet_tables.append((sheet_name, s_df))
                 else:
                     c_df = pd.read_csv(uf)
                     c_df.columns = [str(c).strip() for c in c_df.columns]
-                    frames.append(c_df)
+                    sheet_tables.append((uf.name, c_df))
 
-            raw_df = pd.concat(frames, ignore_index=True)
-            st.write(f"Loaded **{len(raw_df)}** total rows across {len(uploaded_files)} file(s).")
-            st.dataframe(raw_df.head(10), use_container_width=True, hide_index=True)
+            for s_name, s_df in sheet_tables:
+                st.caption(f"Detected sheet **{s_name}**: `{len(s_df)}` rows × `{len(s_df.columns)}` columns")
 
-            cols_available = list(raw_df.columns)
-            default_date_idx = next(
-                (i for i, c in enumerate(cols_available) if "date" in c.lower()), 0
-            )
-            default_habits_idx = next(
-                (i for i, c in enumerate(cols_available) if "habit" in c.lower()),
-                len(cols_available) - 1,
-            )
-
-            ic1, ic2, ic3 = st.columns(3)
-            with ic1:
-                date_col = st.selectbox("Date Column", options=cols_available, index=default_date_idx)
-            with ic2:
-                habits_list_col = st.selectbox(
-                    "Comma-Separated Habits Column",
-                    options=["(None — Use Numeric Columns)"] + cols_available,
-                    index=default_habits_idx + 1,
-                )
-            with ic3:
+            c_imp1, c_imp2 = st.columns(2)
+            with c_imp1:
                 completed_score = st.slider(
-                    "Score Assigned to Checked Habits", min_value=6, max_value=10, value=10
+                    "Score Assigned to Completed Habits (`1.0` / Checked)",
+                    min_value=6,
+                    max_value=10,
+                    value=10,
+                )
+            with c_imp2:
+                merge_same_date = st.checkbox(
+                    "Merge duplicate dates into a single daily record",
+                    value=True,
                 )
 
-            merge_same_date = st.checkbox(
-                "Merge duplicate dates (e.g., combining two logs on 2026-10-18 into one complete day)",
-                value=True,
-            )
-
-            if st.button("🚀 Import & Sync to Supabase", type="primary"):
+            if st.button("🚀 Import All Sheets into Supabase", type="primary"):
                 client, client_err = get_supabase_client()
                 if client_err or client is None:
                     st.error(f"Import Failed — Exact Reason: {client_err}")
@@ -996,72 +1036,103 @@ with tab_inspect:
                     existing_dates = set(df["log_date"].dropna().tolist()) if not df.empty else set()
                     grouped_records: Dict[str, Dict[str, Any]] = {}
 
-                    for _, r in raw_df.iterrows():
-                        dt_parsed = pd.to_datetime(r.get(date_col), errors="coerce")
-                        if pd.isna(dt_parsed):
-                            continue
-                        dt_str = dt_parsed.strftime("%Y-%m-%d")
-                        if dt_str in existing_dates:
+                    for s_name, s_df in sheet_tables:
+                        date_col = next((c for c in s_df.columns if "date" in c.lower()), None)
+                        if not date_col:
                             continue
 
-                        if dt_str not in grouped_records or not merge_same_date:
-                            key_id = dt_str if merge_same_date else f"{dt_str}_{len(grouped_records)}"
-                            grouped_records[key_id] = {
-                                "log_date": dt_str,
-                                "day_context": "Normal Workday",
-                                "habits": {k: None for k in HABIT_COLS.keys()},
-                                "extra_tags": [],
-                            }
+                        has_habits_text_col = any(c.lower() == "habits" for c in s_df.columns)
+                        habit_col_name = next((c for c in s_df.columns if c.lower() == "habits"), None)
+                        matrix_cols = [
+                            c for c in s_df.columns if c.lower() not in ("date", "timestamp", "habits")
+                        ]
 
-                        target = grouped_records[dt_str if merge_same_date else key_id]
+                        for _, r in s_df.iterrows():
+                            dt_parsed = pd.to_datetime(r.get(date_col), errors="coerce")
+                            if pd.isna(dt_parsed):
+                                continue
+                            dt_str = dt_parsed.strftime("%Y-%m-%d")
+                            if dt_str in existing_dates:
+                                continue
 
-                        if habits_list_col != "(None — Use Numeric Columns)" and pd.notna(
-                            r.get(habits_list_col)
-                        ):
-                            items = [
-                                item.strip()
-                                for item in str(r[habits_list_col]).split(",")
-                                if item.strip()
-                            ]
-                            for item in items:
-                                h_key = LABEL_TO_KEY.get(item.lower())
-                                if h_key:
-                                    target["habits"][h_key] = int(completed_score)
-                                elif item not in target["extra_tags"]:
-                                    target["extra_tags"].append(item)
+                            rec_key = dt_str if merge_same_date else f"{dt_str}_{len(grouped_records)}"
+                            if rec_key not in grouped_records:
+                                grouped_records[rec_key] = {
+                                    "log_date": dt_str,
+                                    "day_context": "Normal Workday",
+                                    "habits": {k: None for k in HABIT_COLS.keys()},
+                                    "extra_tags": [],
+                                    "sources": set(),
+                                }
+
+                            target = grouped_records[rec_key]
+                            target["sources"].add(s_name)
+
+                            # Format 1: Comma-separated "Habits" column (Form Responses 1)
+                            if has_habits_text_col and habit_col_name and pd.notna(r.get(habit_col_name)):
+                                items = [
+                                    item.strip()
+                                    for item in str(r[habit_col_name]).split(",")
+                                    if item.strip()
+                                ]
+                                for item in items:
+                                    h_key = ALIAS_TO_KEY.get(item.lower())
+                                    if h_key:
+                                        target["habits"][h_key] = int(completed_score)
+                                    elif item not in target["extra_tags"]:
+                                        target["extra_tags"].append(item)
+
+                            # Format 2: Multi-column binary matrix (Master_Habit_Database)
+                            for m_col in matrix_cols:
+                                cell_val = pd.to_numeric(r.get(m_col), errors="coerce")
+                                if pd.notna(cell_val) and cell_val > 0:
+                                    h_key = ALIAS_TO_KEY.get(m_col.lower().strip())
+                                    if h_key:
+                                        target["habits"][h_key] = int(completed_score)
+                                    elif m_col.strip() not in target["extra_tags"]:
+                                        target["extra_tags"].append(m_col.strip())
 
                     rows_to_insert: List[Dict[str, Any]] = []
-                    for rec in grouped_records.values():
-                        completed_count = sum(
+                    for rec in sorted(grouped_records.values(), key=lambda x: x["log_date"]):
+                        total_done = sum(
                             1 for v in rec["habits"].values() if v is not None and v > 0
-                        )
-                        auto_rating = min(10, max(5, completed_count + 4))
+                        ) + len(rec["extra_tags"])
+                        # Proportional rating based on daily habit volume (5 to 10)
+                        auto_rating = min(10, max(5, total_done + 3)) if total_done > 0 else 5
+
                         meta_dict: Dict[str, Any] = {
-                            "source": "Google Form Import",
+                            "source": " + ".join(sorted(rec["sources"])),
                         }
                         if rec["extra_tags"]:
-                            meta_dict["unmapped_habits"] = ", ".join(rec["extra_tags"])
-                        for k, v in rec["habits"].items():
-                            if v is not None:
-                                meta_dict[k] = v
+                            meta_dict["extra_habits"] = ", ".join(rec["extra_tags"])
 
-                        row_payload: Dict[str, Any] = {
-                            "log_date": rec["log_date"],
-                            "day_context": rec["day_context"],
-                            "overall_rating": auto_rating,
-                            "notes": serialize_notes_with_meta("", "", meta_dict),
-                        }
-                        row_payload.update(rec["habits"])
+                        row_payload = build_db_payload(
+                            log_date_str=rec["log_date"],
+                            day_context=rec["day_context"],
+                            overall_rating=auto_rating,
+                            habit_scores=rec["habits"],
+                            went_well="",
+                            adjustment="",
+                            meta_extra=meta_dict,
+                        )
                         rows_to_insert.append(row_payload)
 
                     if not rows_to_insert:
                         st.warning("No new dates to import (all dates in file already exist in Supabase).")
                     else:
                         try:
-                            ins_res = client.table("habit_logs").insert(rows_to_insert).execute()
-                            if ins_res.data and len(ins_res.data) > 0:
+                            # Batch insert in chunks of 100 for fast, reliable Supabase ingestion
+                            inserted_total = 0
+                            for i in range(0, len(rows_to_insert), 100):
+                                batch = rows_to_insert[i : i + 100]
+                                ins_res = client.table("habit_logs").insert(batch).execute()
+                                if ins_res.data:
+                                    inserted_total += len(ins_res.data)
+                            if inserted_total > 0:
                                 st.cache_data.clear()
-                                st.success(f"Imported {len(ins_res.data)} merged daily rows into Supabase!")
+                                st.success(
+                                    f"Successfully imported {inserted_total} daily records across both sheets!"
+                                )
                                 st.rerun()
                             else:
                                 st.error("Import Failed — Exact Reason: Empty response from Supabase.")
@@ -1105,7 +1176,10 @@ with tab_corr:
                 w3.metric("🧱 Primary Friction", top_friction)
 
         st.markdown("#### Habit Co-Occurrence & Outcome Correlation Matrix")
-        corr_cols = list(HABIT_COLS.keys()) + ["overall_rating"]
+        top_corr_keys = (
+            df[list(HABIT_COLS.keys())].notna().sum().sort_values(ascending=False).head(10).index.tolist()
+        )
+        corr_cols = top_corr_keys + ["overall_rating"]
         corr_labels = {**HABIT_COLS, "overall_rating": "Overall Day Rating"}
         corr_df = df[corr_cols].rename(columns=corr_labels).corr(method="pearson", min_periods=2)
 
