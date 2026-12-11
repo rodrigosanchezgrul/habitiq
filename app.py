@@ -359,6 +359,32 @@ df, load_error = load_habit_logs()
 if load_error:
     st.error(f"**Database Connection Issue:** {load_error}")
 
+df_full = df.copy()
+
+if not df_full.empty:
+    f_col1, f_col2 = st.columns([1.1, 1.4])
+    with f_col1:
+        view_mode = st.radio(
+            "Filter Period",
+            options=["By Year", "By Month", "By Week", "All Time"],
+            horizontal=True,
+            key="global_period_mode",
+        )
+    with f_col2:
+        if view_mode == "By Year":
+            years = sorted(df_full["log_date_dt"].dt.year.dropna().astype(int).unique().tolist(), reverse=True)
+            sel_year = st.selectbox("Select Year", options=years, index=0, key="sel_filter_year")
+            df = df_full[df_full["log_date_dt"].dt.year == sel_year].copy()
+        elif view_mode == "By Month":
+            months = sorted(df_full["month_period"].dropna().unique().tolist(), reverse=True)
+            sel_month = st.selectbox("Select Month", options=months, index=0, key="sel_filter_month")
+            df = df_full[df_full["month_period"] == sel_month].copy()
+        elif view_mode == "By Week":
+            df_full["week_period"] = df_full["log_date_dt"].dt.to_period("W").astype(str)
+            weeks = sorted(df_full["week_period"].dropna().unique().tolist(), reverse=True)
+            sel_week = st.selectbox("Select Week (Mon?Sun)", options=weeks, index=0, key="sel_filter_week")
+            df = df_full[df_full["week_period"] == sel_week].copy()
+
 if not df.empty:
     leaderboard_df = compute_full_leaderboard(df)
     top_habit = leaderboard_df.iloc[0]
@@ -817,7 +843,7 @@ with tab_inspect:
             if client_err or client is None:
                 st.error(f"Import Failed — Exact Reason: {client_err}")
             else:
-                existing_dates = set(df["log_date"].dropna().tolist()) if not df.empty else set()
+                existing_dates = set(df_full["log_date"].dropna().tolist()) if not df_full.empty else set()
                 grouped: Dict[str, List[str]] = {}
 
                 for uf in uploaded_files:
