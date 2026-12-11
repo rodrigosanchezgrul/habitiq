@@ -109,12 +109,20 @@ CORE_HABIT_KEYS = [
     "teeth_morning",
     "punctual_1st_class",
     "cold_shower",
-    "gym",
     "tennis_skills",
     "mass",
+    "bring_sally_up",
+    "face_morning",
+    "sit_3x45",
+    "stretch_legs",
     "read",
     "coronilla",
+    "drive",
+    "teeth_afternoon",
+    "face_evening",
+    "bicycle_10min",
     "sleep_11pm",
+    "wake_630am",
 ]
 
 ALIAS_TO_KEY: Dict[str, str] = {
@@ -451,10 +459,10 @@ with tab_radar:
             st.subheader("True Consistency Radar (0–10 Scale)")
             radar_scope = st.radio(
                 "Habits on Radar",
-                options=["Top 12 Core Habits", "All Active Habits"],
+                options=["My 20 Core Habits", "All Active Habits"],
                 horizontal=True,
             )
-            if radar_scope == "Top 12 Core Habits":
+            if radar_scope == "My 20 Core Habits":
                 radar_keys = CORE_HABIT_KEYS
             else:
                 radar_keys = leaderboard_df[leaderboard_df["Days Done"] > 0]["key"].tolist()
@@ -922,7 +930,7 @@ with tab_corr:
             w2.metric("⚠️ Lowest Consistency (7D)", HABIT_COLS[weak_k], f"{week_rates.iloc[-1]:.0f}%")
             w3.metric("⚡ Daily Output (7D)", f"{week_df['habits_done_count'].mean():.1f} habits/day")
 
-        st.markdown("#### Habit Co-Occurrence Correlation Matrix (Top 12 Core Habits)")
+        st.markdown("#### Habit Co-Occurrence Correlation Matrix (My 20 Core Habits)")
         bin_matrix = df[CORE_HABIT_KEYS].notna().astype(int).rename(columns=HABIT_COLS)
         corr_mat = bin_matrix.corr(method="pearson")
         fig_corr = px.imshow(
