@@ -32,7 +32,7 @@ st.markdown(
         max-width: 1280px;
     }
     div.stButton > button {
-        min-height: 46px;
+        min-height: 44px;
         border-radius: 10px;
         font-weight: 600;
     }
@@ -53,7 +53,7 @@ st.markdown(
 )
 
 # ==============================================================================
-# 2. ALL 31 LIFE OS HABITS & METADATA CODEC
+# 2. ALL 31 LIFE OS HABITS, ROUTINE BUCKETS & WEEKLY TARGETS
 # ==============================================================================
 SQL_HABIT_COLS = {
     "make_up_bed",
@@ -124,6 +124,69 @@ CORE_HABIT_KEYS = [
     "sleep_11pm",
     "wake_630am",
 ]
+
+# Feature 2: Time-of-Day Routine Buckets for your 20 Core Habits
+ROUTINE_BUCKETS: Dict[str, List[str]] = {
+    "🌅 Morning Routine": [
+        "wake_630am",
+        "make_up_bed",
+        "teeth_morning",
+        "cold_shower",
+        "face_morning",
+        "punctual_1st_class",
+    ],
+    "☀️ Daytime & Training": [
+        "english_30_min",
+        "tennis_skills",
+        "mass",
+        "drive",
+        "teeth_afternoon",
+        "bring_sally_up",
+        "sit_3x45",
+        "stretch_legs",
+        "bicycle_10min",
+    ],
+    "🌙 Evening Wind-Down": [
+        "teeth_evening",
+        "face_evening",
+        "read",
+        "coronilla",
+        "sleep_11pm",
+    ],
+}
+
+# Feature 3: Flexible Weekly Targets (days/week)
+WEEKLY_TARGETS: Dict[str, int] = {
+    "make_up_bed": 7,
+    "teeth_morning": 7,
+    "teeth_evening": 7,
+    "face_morning": 7,
+    "face_evening": 7,
+    "sleep_11pm": 6,
+    "english_30_min": 5,
+    "punctual_1st_class": 5,
+    "cold_shower": 5,
+    "wake_630am": 5,
+    "read": 5,
+    "coronilla": 5,
+    "teeth_afternoon": 5,
+    "tennis_skills": 4,
+    "stretch_legs": 4,
+    "bring_sally_up": 3,
+    "sit_3x45": 3,
+    "bicycle_10min": 3,
+    "drive": 3,
+    "mass": 1,
+}
+
+# Feature 5: One-Tap Mood / Energy Options
+MOOD_OPTIONS = {
+    0: "— Skip",
+    1: "😫 Low",
+    2: "😐 Okay",
+    3: "🙂 Good",
+    4: "🔥 Peak",
+}
 
 ALIAS_TO_KEY: Dict[str, str] = {
     **{v.lower().strip(): k for k, v in HABIT_COLS.items()},
@@ -226,6 +289,11 @@ def load_habit_logs() -> Tuple[pd.DataFrame, Optional[str]]:
         df["clean_note"] = parsed.apply(lambda x: x[0])
         meta_dicts = parsed.apply(lambda x: x[1])
 
+        df["mood_score"] = pd.to_numeric(
+            meta_dicts.apply(lambda m: m.get("mood", np.nan)), errors="coerce"
+        )
+        df.loc[df["mood_score"] <= 0, "mood_score"] = np.nan
+
         for col, label in HABIT_COLS.items():
             meta_series = meta_dicts.apply(lambda m: m.get(col, np.nan))
             if col in df.columns:
@@ -267,10 +335,13 @@ def build_db_payload(
     day_context: str,
     completed_keys: List[str],
     note_text: str,
+    mood_score: int = 0,
 ) -> Dict[str, Any]:
     meta_payload: Dict[str, Any] = {}
     for k in completed_keys:
         meta_payload[k] = 10
+    if mood_score and int(mood_score) > 0:
+        meta_payload["mood"] = int(mood_score)
 
     auto_rating = min(10, max(4, len(completed_keys) + 3)) if completed_keys else 4
     payload: Dict[str, Any] = {
@@ -285,7 +356,7 @@ def build_db_payload(
 
 
 # ==============================================================================
-# 4. ANALYTICS ENGINE (ALL 31 HABITS)
+# 4. ANALYTICS ENGINE (STRENGTH SCORE + BOUNCE-BACK RATE + STREAKS)
 # ==============================================================================
 def compute_full_leaderboard(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
@@ -306,30 +377,38 @@ def compute_full_leaderboard(df: pd.DataFrame) -> pd.DataFrame:
         done_count = int(done_mask.sum())
         pct_all = (done_count / total_logged * 100.0) if total_logged > 0 else 0.0
 
-        if done_count > 0:
-            first_dt = daily.loc[done_mask, "log_date_dt"].min()
-            last_dt = daily.loc[done_mask, "log_date_dt"].max()
-            active_span_days = int((daily["log_date_dt"] >= first_dt).sum())
-            pct_active = (done_count / active_span_days * 100.0) if active_span_days > 0 else 0.0
-            first_str = first_dt.strftime("%Y-%m-%d")
-            last_str = last_dt.strftime("%Y-%m-%d")
-        else:
-            pct_active = 0.0
-            first_str = "-"
-            last_str = "-"
+        # Feature 1: Exponential Habit Strength Score (0-100%, Loop-style momentum)
+        strength = 0.0
+        alpha = 0.07
+        cal_vals = [1 if (pd.notna(v) and v > 0) else 0 for v in cal_df[k].tolist()]
+        for v in cal_vals:
+            strength = strength * (1.0 - alpha) + (100.0 * alpha if v == 1 else 0.0)
+
+        # Feature 6: "Never Miss Twice" Bounce-Back Rate %
+        misses = 0
+        bounces = 0
+        started = False
+        for i in range(len(cal_vals) - 1):
+            if cal_vals[i] == 1:
+                started = True
+            elif started and cal_vals[i] == 0:
+                misses += 1
+                if cal_vals[i + 1] == 1:
+                    bounces += 1
+        bounce_rate = round((bounces / misses * 100.0), 0) if misses > 0 else (100.0 if done_count > 0 else 0.0)
 
         longest = 0
         curr = 0
-        for val in cal_df[k]:
-            if pd.notna(val) and val > 0:
+        for v in cal_vals:
+            if v == 1:
                 curr += 1
                 longest = max(longest, curr)
             else:
                 curr = 0
 
         current_streak = 0
-        for val in reversed(cal_df[k].tolist()):
-            if pd.notna(val) and val > 0:
+        for v in reversed(cal_vals):
+            if v == 1:
                 current_streak += 1
             else:
                 break
@@ -340,18 +419,17 @@ def compute_full_leaderboard(df: pd.DataFrame) -> pd.DataFrame:
                 "Habit": label,
                 "Days Done": done_count,
                 "Consistency %": round(pct_all, 1),
-                "Active %": round(pct_active, 1),
+                "Strength %": round(strength, 1),
+                "Bounce-Back %": int(bounce_rate),
                 "Longest Streak": longest,
                 "Current Streak": current_streak,
-                "First Logged": first_str,
-                "Last Logged": last_str,
             }
         )
-    return pd.DataFrame(rows).sort_values(["Days Done", "Active %"], ascending=[False, False])
+    return pd.DataFrame(rows).sort_values(["Days Done", "Strength %"], ascending=[False, False])
 
 
 # ==============================================================================
-# 5. HEADER & KPI RIBBON
+# 5. HEADER, TIMEFRAME FILTER & KPI RIBBON
 # ==============================================================================
 if "save_banner" not in st.session_state:
     st.session_state.save_banner = None
@@ -361,7 +439,7 @@ if "retry_trigger" not in st.session_state:
     st.session_state.retry_trigger = False
 
 st.title("⚡ HabitIQ — Life OS Analyzer")
-st.caption("31-Habit Performance Telemetry • Consistency Analytics & 5-Second Daily Check-In")
+st.caption("31-Habit Performance Telemetry • Strength Scores, Weekly Targets & 5-Second Check-In")
 
 df, load_error = load_habit_logs()
 if load_error:
@@ -390,20 +468,21 @@ if not df_full.empty:
         elif view_mode == "By Week":
             df_full["week_period"] = df_full["log_date_dt"].dt.to_period("W").astype(str)
             weeks = sorted(df_full["week_period"].dropna().unique().tolist(), reverse=True)
-            sel_week = st.selectbox("Select Week (Mon?Sun)", options=weeks, index=0, key="sel_filter_week")
+            sel_week = st.selectbox("Select Week (Mon–Sun)", options=weeks, index=0, key="sel_filter_week")
             df = df_full[df_full["week_period"] == sel_week].copy()
 
 if not df.empty:
     leaderboard_df = compute_full_leaderboard(df)
     top_habit = leaderboard_df.iloc[0]
     avg_habits_per_day = df["habits_done_count"].mean()
-    best_day_row = df.loc[df["habits_done_count"].idxmax()]
+    avg_strength = leaderboard_df[leaderboard_df["key"].isin(CORE_HABIT_KEYS)]["Strength %"].mean()
+    avg_bounce = leaderboard_df[leaderboard_df["key"].isin(CORE_HABIT_KEYS)]["Bounce-Back %"].mean()
 
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Logged Days", f"{df['log_date'].nunique()}")
     k2.metric("Avg Habits / Day", f"{avg_habits_per_day:.1f}")
-    k3.metric("#1 Anchor Habit", top_habit["Habit"], f"{top_habit['Consistency %']}% ({top_habit['Days Done']}d)")
-    k4.metric("Peak Day Record", f"{int(best_day_row['habits_done_count'])} habits", best_day_row["log_date"])
+    k3.metric("Core Habit Strength", f"{avg_strength:.0f}%", f"#1: {top_habit['Habit']}")
+    k4.metric("Never-Miss-Twice Rate", f"{avg_bounce:.0f}%", "Next-day bounce-back")
 else:
     leaderboard_df = pd.DataFrame()
 
@@ -412,25 +491,39 @@ else:
 # ==============================================================================
 tab_radar, tab_trends, tab_log, tab_inspect, tab_corr = st.tabs(
     [
-        "🏆 All 31 Habits & Radar",
+        "🏆 Habits, Targets & Calendar",
         "📈 Trends & Day-of-Week",
         "⚡ 5-Second Check-In",
         "🔍 Inspect, Edit & DB",
-        "🔗 Habit Synergies & Review",
+        "🔗 Synergies & Mood",
     ]
 )
 
 # ------------------------------------------------------------------------------
-# TAB 1: ALL 31 HABITS LEADERBOARD, TRUE CONSISTENCY RADAR & HEATMAP
+# TAB 1: LEADERBOARD, RADAR, WEEKLY TARGETS & GITHUB CALENDAR HEATMAP
 # ------------------------------------------------------------------------------
 with tab_radar:
     if df.empty:
-        st.info("No habit logs found yet. Import `Life OS - Habits.xlsx` in Tab 4 or log today in Tab 3.")
+        st.info("No habit logs found for this period. Import data in Tab 4 or log today in Tab 3.")
     else:
-        col_left, col_right = st.columns([1.25, 1.0])
+        # Feature 3: Flexible Weekly Targets Progress Board (Latest 7 Days in Selection)
+        st.subheader("🎯 Weekly Target Progress (Latest 7 Days)")
+        max_dt = df["log_date_dt"].max()
+        week_slice = df[df["log_date_dt"] >= (max_dt - pd.Timedelta(days=6))]
+        t_cols = st.columns(4)
+        for idx, h_key in enumerate(CORE_HABIT_KEYS):
+            target = WEEKLY_TARGETS.get(h_key, 5)
+            done_w = int(week_slice[h_key].notna().sum())
+            pct_t = min(1.0, done_w / max(1, target))
+            with t_cols[idx % 4]:
+                st.markdown(f"**{HABIT_COLS[h_key]}** — `{done_w}/{target}x`")
+                st.progress(pct_t)
+
+        st.markdown("---")
+        col_left, col_right = st.columns([1.2, 1.0])
 
         with col_left:
-            st.subheader("Complete Ranking — All 31 Habits")
+            st.subheader("Complete Ranking — All Active Habits")
             plot_lb = leaderboard_df[leaderboard_df["Days Done"] > 0].sort_values("Days Done", ascending=True)
             fig_bar = go.Figure(
                 go.Bar(
@@ -438,20 +531,20 @@ with tab_radar:
                     y=plot_lb["Habit"],
                     orientation="h",
                     marker=dict(
-                        color=plot_lb["Consistency %"],
+                        color=plot_lb["Strength %"],
                         colorscale="Viridis",
                         showscale=True,
-                        colorbar=dict(title="Rate %"),
+                        colorbar=dict(title="Strength %"),
                     ),
                     text=[f"{d}d ({p}%)" for d, p in zip(plot_lb["Days Done"], plot_lb["Consistency %"])],
                     textposition="outside",
                 )
             )
             fig_bar.update_layout(
-                xaxis=dict(title="Total Days Completed", range=[0, max(plot_lb["Days Done"].max() * 1.18, 10)]),
+                xaxis=dict(title="Days Completed", range=[0, max(plot_lb["Days Done"].max() * 1.2, 5)]),
                 yaxis=dict(title=""),
                 margin=dict(l=10, r=25, t=15, b=20),
-                height=720,
+                height=680,
             )
             st.plotly_chart(fig_bar, use_container_width=True)
 
@@ -462,29 +555,24 @@ with tab_radar:
                 options=["My 20 Core Habits", "All Active Habits"],
                 horizontal=True,
             )
-            if radar_scope == "My 20 Core Habits":
-                radar_keys = CORE_HABIT_KEYS
-            else:
-                radar_keys = leaderboard_df[leaderboard_df["Days Done"] > 0]["key"].tolist()
+            radar_keys = (
+                CORE_HABIT_KEYS
+                if radar_scope == "My 20 Core Habits"
+                else leaderboard_df[leaderboard_df["Days Done"] > 0]["key"].tolist()
+            )
 
-            max_dt = df["log_date_dt"].max()
             df_30d = df[df["log_date_dt"] >= (max_dt - pd.Timedelta(days=29))]
-            df_90d = df[df["log_date_dt"] >= (max_dt - pd.Timedelta(days=89))]
-
             days_all = max(1, df["log_date"].nunique())
-            days_90 = max(1, df_90d["log_date"].nunique())
             days_30 = max(1, df_30d["log_date"].nunique())
 
             rate_all = (df[radar_keys].notna().sum() / days_all) * 10.0
-            rate_90 = (df_90d[radar_keys].notna().sum() / days_90) * 10.0
             rate_30 = (df_30d[radar_keys].notna().sum() / days_30) * 10.0
 
             r_labels = [HABIT_COLS[k] for k in radar_keys]
             fig_radar = go.Figure()
             for name, series, color, fill_mode in [
-                ("All-Time Rate", rate_all, "#6366F1", "toself"),
-                ("Last 90 Days", rate_90, "#10B981", "none"),
-                ("Last 30 Days", rate_30, "#F59E0B", "toself"),
+                ("Selected Period", rate_all, "#6366F1", "toself"),
+                ("Latest 30 Days", rate_30, "#F59E0B", "toself"),
             ]:
                 vals = [round(float(series[k]), 2) for k in radar_keys]
                 fig_radar.add_trace(
@@ -494,7 +582,7 @@ with tab_radar:
                         name=name,
                         mode="lines+markers",
                         fill=fill_mode,
-                        opacity=0.78,
+                        opacity=0.75,
                         line=dict(color=color, width=2.2),
                     )
                 )
@@ -503,39 +591,73 @@ with tab_radar:
                 polar=dict(radialaxis=dict(visible=True, range=[0, 10], tickvals=[2, 4, 6, 8, 10])),
                 legend=dict(orientation="h", yanchor="bottom", y=1.08, xanchor="center", x=0.5),
                 margin=dict(l=35, r=35, t=45, b=25),
-                height=440,
+                height=420,
             )
             st.plotly_chart(fig_radar, use_container_width=True)
-            st.caption("Scale: `10` = done 100% of logged days, `5` = done 50% of logged days.")
 
-            st.markdown("#### Full Metrics Table (All 31 Habits)")
+            st.markdown("#### Strength & Bounce-Back Ledger")
             st.dataframe(
                 leaderboard_df[
-                    ["Habit", "Days Done", "Consistency %", "Active %", "Longest Streak", "Current Streak"]
+                    ["Habit", "Days Done", "Strength %", "Bounce-Back %", "Longest Streak", "Current Streak"]
                 ],
                 use_container_width=True,
                 hide_index=True,
                 height=240,
             )
 
-        st.markdown("#### Recent 21-Day Habit Execution Grid")
-        recent_21 = (
-            df.sort_values("log_date_dt")
-            .groupby("log_date", as_index=False)[CORE_HABIT_KEYS]
-            .max()
-            .tail(21)
+        # Feature 4: GitHub-Style Full-Year Calendar Heatmap (Per Habit)
+        st.markdown("---")
+        st.subheader("🟩 GitHub-Style Full-Year Habit Calendar")
+        gh_c1, gh_c2 = st.columns([1.5, 1.0])
+        with gh_c1:
+            gh_habit = st.selectbox(
+                "Select Habit to Inspect",
+                options=list(HABIT_COLS.keys()),
+                index=0,
+                format_func=lambda k: HABIT_COLS[k],
+                key="gh_habit_sel",
+            )
+        with gh_c2:
+            gh_years = sorted(df_full["log_date_dt"].dt.year.dropna().astype(int).unique().tolist(), reverse=True)
+            gh_year = st.selectbox("Calendar Year", options=gh_years, index=0, key="gh_year_sel")
+
+        yr_dates = pd.date_range(f"{gh_year}-01-01", f"{gh_year}-12-31", freq="D")
+        yr_done = set(
+            df_full[(df_full["log_date_dt"].dt.year == gh_year) & (df_full[gh_habit].notna())]["log_date_dt"]
+            .dt.strftime("%Y-%m-%d")
+            .tolist()
         )
-        grid_df = recent_21.set_index("log_date")[CORE_HABIT_KEYS].notna().astype(int).T
-        grid_df.index = [HABIT_COLS[k] for k in grid_df.index]
-        fig_grid = px.imshow(
-            grid_df,
-            color_continuous_scale=[[0, "#1E293B"], [1, "#10B981"]],
-            aspect="auto",
-            labels=dict(x="Date", y="Habit", color="Done"),
+        cal_grid = np.zeros((7, 53), dtype=int)
+        hover_text = [["" for _ in range(53)] for _ in range(7)]
+        start_offset = yr_dates[0].weekday()
+        for d in yr_dates:
+            day_idx = (d - yr_dates[0]).days + start_offset
+            wk = min(52, day_idx // 7)
+            dow = d.weekday()
+            d_str = d.strftime("%Y-%m-%d")
+            done_flag = 1 if d_str in yr_done else 0
+            cal_grid[dow, wk] = done_flag
+            hover_text[dow][wk] = f"{d_str}: {'✅ Done' if done_flag else '—'}"
+
+        fig_gh = go.Figure(
+            data=go.Heatmap(
+                z=cal_grid,
+                y=["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+                x=[f"W{w+1}" for w in range(53)],
+                text=hover_text,
+                hoverinfo="text",
+                colorscale=[[0, "#1E293B"], [1, "#10B981"]],
+                showscale=False,
+                xgap=3,
+                ygap=3,
+            )
         )
-        fig_grid.update_coloraxes(showscale=False)
-        fig_grid.update_layout(margin=dict(l=10, r=10, t=15, b=10), height=320)
-        st.plotly_chart(fig_grid, use_container_width=True)
+        fig_gh.update_layout(
+            yaxis=dict(autorange="reversed"),
+            margin=dict(l=10, r=10, t=15, b=10),
+            height=220,
+        )
+        st.plotly_chart(fig_gh, use_container_width=True)
 
 # ------------------------------------------------------------------------------
 # TAB 2: TRENDS, DAY-OF-WEEK & MONTHLY HABIT EVOLUTION
@@ -642,11 +764,11 @@ with tab_trends:
             st.plotly_chart(fig_month, use_container_width=True)
 
 # ------------------------------------------------------------------------------
-# TAB 3: 5-SECOND FAST CHECK-IN (TAP CHECKBOXES ONLY)
+# TAB 3: 5-SECOND FAST CHECK-IN (ROUTINE BUCKETS + 1-TAP MOOD)
 # ------------------------------------------------------------------------------
 with tab_log:
     st.subheader("⚡ 5-Second Daily Check-In")
-    st.caption("Tap the habits you completed today and hit Save. No sliders or essays needed.")
+    st.caption("Tap a routine button or individual checkboxes, pick your energy, and hit Save.")
 
     if st.session_state.save_banner:
         st.success(st.session_state.save_banner)
@@ -656,6 +778,25 @@ with tab_log:
         st.error(f"Save Failed — Exact Reason: {st.session_state.last_save_error}")
         if st.button("🔄 Try Again", key="btn_retry_save"):
             st.session_state.retry_trigger = True
+
+    # 1-Click Routine Preset Buttons
+    qb1, qb2, qb3, qb4 = st.columns(4)
+    if qb1.button("🌅 Check All Morning", use_container_width=True):
+        for k in ROUTINE_BUCKETS["🌅 Morning Routine"]:
+            st.session_state[f"chk_{k}"] = True
+        st.rerun()
+    if qb2.button("☀️ Check All Daytime", use_container_width=True):
+        for k in ROUTINE_BUCKETS["☀️ Daytime & Training"]:
+            st.session_state[f"chk_{k}"] = True
+        st.rerun()
+    if qb3.button("🌙 Check All Evening", use_container_width=True):
+        for k in ROUTINE_BUCKETS["🌙 Evening Wind-Down"]:
+            st.session_state[f"chk_{k}"] = True
+        st.rerun()
+    if qb4.button("🧹 Clear All", use_container_width=True):
+        for k in HABIT_COLS.keys():
+            st.session_state[f"chk_{k}"] = False
+        st.rerun()
 
     with st.form("fast_checkin_form", clear_on_submit=False):
         top1, top2, top3 = st.columns([1.0, 1.1, 1.9])
@@ -670,19 +811,38 @@ with tab_log:
                 key="fast_note",
             )
 
-        st.markdown("**Core Daily Habits**")
+        # Feature 5: One-Tap Mood / Energy Selector
+        mood_input = st.radio(
+            "Energy / Mood Today",
+            options=list(MOOD_OPTIONS.keys()),
+            format_func=lambda m: MOOD_OPTIONS[m],
+            index=3,
+            horizontal=True,
+            key="fast_mood",
+        )
+
         checked_habits: Dict[str, bool] = {}
-        core_cols = st.columns(4)
-        for idx, h_key in enumerate(CORE_HABIT_KEYS):
-            with core_cols[idx % 4]:
-                checked_habits[h_key] = st.checkbox(HABIT_COLS[h_key], value=False, key=f"chk_{h_key}")
+        for bucket_name, bucket_keys in ROUTINE_BUCKETS.items():
+            st.markdown(f"**{bucket_name}**")
+            b_cols = st.columns(3)
+            for idx, h_key in enumerate(bucket_keys):
+                with b_cols[idx % 3]:
+                    checked_habits[h_key] = st.checkbox(
+                        HABIT_COLS[h_key],
+                        value=st.session_state.get(f"chk_{h_key}", False),
+                        key=f"chk_{h_key}",
+                    )
 
         other_keys = [k for k in HABIT_COLS.keys() if k not in CORE_HABIT_KEYS]
-        with st.expander("➕ More Habits (Workout, Wake-Up, Sports & Extras)", expanded=False):
+        with st.expander("➕ More Habits (Extras)", expanded=False):
             extra_cols = st.columns(4)
             for idx, h_key in enumerate(other_keys):
                 with extra_cols[idx % 4]:
-                    checked_habits[h_key] = st.checkbox(HABIT_COLS[h_key], value=False, key=f"chk_{h_key}")
+                    checked_habits[h_key] = st.checkbox(
+                        HABIT_COLS[h_key],
+                        value=st.session_state.get(f"chk_{h_key}", False),
+                        key=f"chk_{h_key}",
+                    )
 
         submitted = st.form_submit_button("✅ Save Today's Habits", type="primary", use_container_width=True)
 
@@ -699,6 +859,7 @@ with tab_log:
                 day_context=day_ctx_input,
                 completed_keys=done_keys,
                 note_text=quick_note_input,
+                mood_score=int(mood_input),
             )
             try:
                 res = client.table("habit_logs").insert(db_payload).execute()
@@ -724,14 +885,15 @@ with tab_inspect:
     st.subheader("Inspect, Edit, Delete & Clean Database")
 
     if df.empty:
-        st.info("No records in `habit_logs` yet.")
+        st.info("No records in `habit_logs` for this period.")
     else:
         row_options = df["id"].dropna().astype(int).tolist()
 
         def format_row_option(rid: int) -> str:
             r = df[df["id"] == rid].iloc[0]
             cnt = int(r["habits_done_count"])
-            return f"Row #{rid} — {r['log_date']} | {r['day_context']} ({cnt} habits)"
+            m_tag = MOOD_OPTIONS.get(int(r["mood_score"]), "") if pd.notna(r["mood_score"]) else ""
+            return f"Row #{rid} — {r['log_date']} | {r['day_context']} ({cnt} habits) {m_tag}"
 
         sel_rid = st.selectbox(
             "Select Log Entry",
@@ -747,7 +909,8 @@ with tab_inspect:
                 completed_labels = [
                     HABIT_COLS[k] for k in HABIT_COLS.keys() if pd.notna(sel_row[k]) and sel_row[k] > 0
                 ]
-                st.markdown(f"### Row #{sel_rid} • {sel_row['log_date']} ({sel_row['day_context']})")
+                m_disp = MOOD_OPTIONS.get(int(sel_row["mood_score"]), "-") if pd.notna(sel_row["mood_score"]) else "-"
+                st.markdown(f"### Row #{sel_rid} • {sel_row['log_date']} ({sel_row['day_context']}) • Mood: {m_disp}")
                 st.markdown(
                     f"**Completed ({len(completed_labels)}):** "
                     + (", ".join(completed_labels) if completed_labels else "-")
@@ -779,6 +942,14 @@ with tab_inspect:
                 )
                 edit_ctx = ec2.selectbox("Day Type", DAY_CONTEXT_OPTIONS, index=ctx_idx)
                 edit_note = ec3.text_input("Note", value=str(sel_row["clean_note"] or ""))
+                cur_mood = int(sel_row["mood_score"]) if pd.notna(sel_row["mood_score"]) else 0
+                edit_mood = st.radio(
+                    "Energy / Mood",
+                    options=list(MOOD_OPTIONS.keys()),
+                    format_func=lambda m: MOOD_OPTIONS[m],
+                    index=cur_mood,
+                    horizontal=True,
+                )
 
                 edit_checks: Dict[str, bool] = {}
                 e_cols = st.columns(4)
@@ -800,6 +971,7 @@ with tab_inspect:
                             day_context=edit_ctx,
                             completed_keys=upd_keys,
                             note_text=edit_note,
+                            mood_score=int(edit_mood),
                         )
                         try:
                             upd_res = (
@@ -821,11 +993,13 @@ with tab_inspect:
         table_rows = []
         for _, r in df.iterrows():
             done_list = [HABIT_COLS[k] for k in HABIT_COLS.keys() if pd.notna(r[k]) and r[k] > 0]
+            m_lbl = MOOD_OPTIONS.get(int(r["mood_score"]), "-") if pd.notna(r["mood_score"]) else "-"
             table_rows.append(
                 {
                     "Row #": int(r["id"]) if pd.notna(r["id"]) else "-",
                     "Date": fmt_val(r["log_date"]),
                     "Day Type": fmt_val(r["day_context"]),
+                    "Mood": m_lbl,
                     "Count": len(done_list),
                     "Completed Habits": ", ".join(done_list) if done_list else "-",
                     "Note": fmt_val(r["clean_note"]),
@@ -909,12 +1083,12 @@ with tab_inspect:
                         st.error(f"Import Failed — Exact Reason: {exc}")
 
 # ------------------------------------------------------------------------------
-# TAB 5: HABIT SYNERGIES & AUTOMATED WEEKLY REVIEW
+# TAB 5: HABIT SYNERGIES, MOOD DRIVERS & AUTOMATED WEEKLY REVIEW
 # ------------------------------------------------------------------------------
 with tab_corr:
-    st.subheader("Habit Synergies & Automated Weekly Review")
+    st.subheader("Habit Synergies, Mood Drivers & Weekly Review")
     if df.empty or len(df) < 5:
-        st.info("Log at least 5 days to unlock habit co-occurrence synergies.")
+        st.info("Log at least 5 days in this period to unlock habit synergies.")
     else:
         max_dt = df["log_date_dt"].max()
         week_df = df[df["log_date_dt"] >= (max_dt - pd.Timedelta(days=6))]
@@ -930,6 +1104,34 @@ with tab_corr:
             w2.metric("⚠️ Lowest Consistency (7D)", HABIT_COLS[weak_k], f"{week_rates.iloc[-1]:.0f}%")
             w3.metric("⚡ Daily Output (7D)", f"{week_df['habits_done_count'].mean():.1f} habits/day")
 
+        # Feature 5 Analytics: Which habits correlate with 🔥 Peak Mood days
+        mood_df = df[df["mood_score"].notna()].copy()
+        if len(mood_df) >= 3:
+            st.markdown("#### 🔥 Habits That Drive Your Best Mood / Energy Days")
+            mood_impact = []
+            for k in CORE_HABIT_KEYS:
+                done_m = mood_df[mood_df[k].notna()]["mood_score"].mean()
+                miss_m = mood_df[mood_df[k].isna()]["mood_score"].mean()
+                if pd.notna(done_m) and pd.notna(miss_m):
+                    mood_impact.append(
+                        {"Habit": HABIT_COLS[k], "Mood Lift": round(done_m - miss_m, 2), "Avg Mood When Done": round(done_m, 2)}
+                    )
+            if mood_impact:
+                mi_df = pd.DataFrame(mood_impact).sort_values("Mood Lift", ascending=True)
+                fig_mood = px.bar(
+                    mi_df,
+                    x="Mood Lift",
+                    y="Habit",
+                    orientation="h",
+                    color="Mood Lift",
+                    color_continuous_scale="RdYlGn",
+                    labels={"Mood Lift": "Energy Lift vs Skipped Days"},
+                )
+                fig_mood.update_layout(margin=dict(l=10, r=10, t=15, b=10), height=320)
+                st.plotly_chart(fig_mood, use_container_width=True)
+        else:
+            st.info("Log your 1-tap Mood / Energy for at least 3 days in Tab 3 to unlock the **Mood Drivers** chart.")
+
         st.markdown("#### Habit Co-Occurrence Correlation Matrix (My 20 Core Habits)")
         bin_matrix = df[CORE_HABIT_KEYS].notna().astype(int).rename(columns=HABIT_COLS)
         corr_mat = bin_matrix.corr(method="pearson")
@@ -941,5 +1143,5 @@ with tab_corr:
             zmax=1,
             aspect="auto",
         )
-        fig_corr.update_layout(margin=dict(l=10, r=10, t=15, b=10), height=460)
+        fig_corr.update_layout(margin=dict(l=10, r=10, t=15, b=10), height=520)
         st.plotly_chart(fig_corr, use_container_width=True)
